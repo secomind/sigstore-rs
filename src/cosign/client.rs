@@ -42,6 +42,7 @@ pub struct Client {
     pub(crate) registry_client: Box<dyn crate::registry::ClientCapabilities>,
     pub(crate) rekor_pub_keys: Option<BTreeMap<String, CosignVerificationKey>>,
     pub(crate) fulcio_cert_pool: Option<CertificatePool>,
+    pub(crate) allow_missing_tlog: bool,
 }
 
 #[async_trait]
@@ -287,6 +288,7 @@ impl Client {
                     source_image,
                     self.fulcio_cert_pool.as_ref(),
                     self.rekor_pub_keys.as_ref(),
+                    self.allow_missing_tlog,
                 ) {
                     Ok(sl) => layers.push(sl),
                     Err(e) => {
@@ -322,6 +324,7 @@ mod tests {
             registry_client: Box::new(mock_client),
             rekor_pub_keys: Some(rekor_pub_keys),
             fulcio_cert_pool: Some(get_fulcio_cert_pool()),
+            allow_missing_tlog: false,
         }
     }
 

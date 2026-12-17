@@ -59,6 +59,7 @@ pub struct ClientBuilder<'a> {
     oci_client_config: ClientConfig,
     rekor_pub_keys: Option<BTreeMap<String, &'a [u8]>>,
     fulcio_certs: Vec<CertificateDer<'a>>,
+    allow_missing_tlog: bool,
     #[cfg(feature = "cached-client")]
     enable_registry_caching: bool,
 }
@@ -69,6 +70,23 @@ impl<'a> ClientBuilder<'a> {
     #[cfg_attr(docsrs, doc(cfg(feature = "cached-client")))]
     pub fn enable_registry_caching(mut self) -> Self {
         self.enable_registry_caching = true;
+        self
+    }
+
+    /// Accept Sigstore bundles that carry no transparency log entry.
+    ///
+    /// This mirrors `cosign verify --insecure-ignore-tlog` for the
+    /// *absent*-entry case: signing configurations without Rekor produce
+    /// bundles with no tlog entries, and without this opt-in such layers
+    /// are rejected. A bundle that *does* carry a tlog entry is still
+    /// fully verified (SET, inclusion proof, body consistency) and still
+    /// requires Rekor public keys — this flag only tolerates absence, it
+    /// never skips verification of present evidence. Downstream
+    /// constraints that require Rekor evidence (e.g.
+    /// `CertificateVerifier` with `require_rekor_bundle = true`) still
+    /// reject layers accepted under this flag.
+    pub fn allow_missing_tlog(mut self) -> Self {
+        self.allow_missing_tlog = true;
         self
     }
 
@@ -147,6 +165,7 @@ impl<'a> ClientBuilder<'a> {
             registry_client,
             rekor_pub_keys,
             fulcio_cert_pool,
+            allow_missing_tlog: self.allow_missing_tlog,
         })
     }
 }
@@ -200,6 +219,24 @@ mod tests {
         assert!(
             keys.contains_key(OLD_REKOR_ED25519_KEY_ID),
             "Expected parsed key to have the correct key ID"
+        );
+    }
+
+    #[test]
+    fn client_builder_allow_missing_tlog_defaults_off_and_propagates() {
+        let client = ClientBuilder::default().build().expect("build failed");
+        assert!(
+            !client.allow_missing_tlog,
+            "allow_missing_tlog must default to off"
+        );
+
+        let client = ClientBuilder::default()
+            .allow_missing_tlog()
+            .build()
+            .expect("build failed");
+        assert!(
+            client.allow_missing_tlog,
+            "allow_missing_tlog() must propagate to the built client"
         );
     }
 }

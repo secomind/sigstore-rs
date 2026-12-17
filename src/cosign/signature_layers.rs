@@ -375,7 +375,18 @@ impl SignatureLayer {
     /// Cosign (new bundle format) stores the bundle as an OCI referrer layer with media type
     /// `application/vnd.dev.sigstore.bundle.v0.3+json`. The bundle contains:
     ///   - a DSSE envelope whose payload is an in-toto Statement v1;
-    ///   - verification material (DER certificate, tlog entries).
+    ///   - verification material in one of the certificate forms:
+    ///     * `Certificate` — a single leaf certificate (keyless/Fulcio);
+    ///     * `X509CertificateChain` — leaf first, then intermediates
+    ///       (`cosign sign --certificate/--certificate-chain`, typically
+    ///       verified with `--allow-certificate-chain`); the root is never
+    ///       carried in the bundle and must come from the trust root.
+    ///
+    ///     `PublicKey` verification material (`cosign sign --key …`) is
+    ///     rejected for now, as before: it conveys only an unauthenticated
+    ///     hint and no key material, so it cannot be turned into a layer
+    ///     here.
+    ///   - transparency log entries (see `allow_missing_tlog` below).
     ///
     /// The bundle is parsed directly into the protobuf-derived
     /// [`sigstore_protobuf_specs`] `Bundle` type (the same type used by
@@ -386,15 +397,30 @@ impl SignatureLayer {
     ///   - `raw_data` holds the DSSE PAE bytes (what was actually signed);
     ///   - `signature` holds the base64-encoded DSSE signature;
     ///   - `simple_signing` is synthesised from the in-toto statement subject;
-    ///   - `certificate_signature` is populated from the embedded certificate.
+    ///   - `certificate_signature` is populated from the embedded leaf
+    ///     certificate when it validates against the configured cert pool
+    ///     (using any intermediates the bundle carries). It is `None` for
+    ///     unrecognised certificates; certificate-subject constraints
+    ///     reject such layers, while pinned-key constraints
+    ///     ([`CertificateVerifier`](crate::cosign::verification_constraint::CertificateVerifier))
+    ///     verify the signature directly and decide for themselves.
     ///
-    /// The tlog entry's Signed Entry Timestamp (SET / inclusion promise) is
-    /// verified against the corresponding Rekor public key and the inclusion
-    /// proof (Merkle path + checkpoint) is verified offline.
+    /// Transparency log entries are required by default: when an entry is
+    /// present it is fully verified — Signed Entry Timestamp (SET /
+    /// inclusion promise), Merkle inclusion proof, and body consistency
+    /// against this bundle's envelope, signature and certificate — and
+    /// Rekor public keys are then required. More than one entry is
+    /// rejected.
     ///
-    /// Rekor public keys are required for v0.3 verification. Missing keys,
-    /// missing inclusion promise/proof, or failed transparency verification all
-    /// cause the layer to be rejected.
+    /// `allow_missing_tlog` (from
+    /// [`ClientBuilder::allow_missing_tlog`](crate::cosign::ClientBuilder::allow_missing_tlog),
+    /// mirroring `cosign verify --insecure-ignore-tlog` for the absent
+    /// case) additionally accepts bundles with *no* entry — signing
+    /// configurations without Rekor (`"rekorTlogConfig":{}`) produce
+    /// those. The resulting layer carries no tlog evidence
+    /// (`bundle: None`), so constraints that require Rekor evidence
+    /// reject it downstream. The flag never skips verification of a
+    /// present entry.
     #[cfg(any(feature = "verify", feature = "sign"))]
     pub(crate) fn from_sigstore_bundle(
         bundle_data: &[u8],
@@ -403,6 +429,7 @@ impl SignatureLayer {
         source_image_ref: &OciReference,
         fulcio_cert_pool: Option<&CertificatePool>,
         rekor_pub_keys: Option<&BTreeMap<String, CosignVerificationKey>>,
+        allow_missing_tlog: bool,
     ) -> Result<SignatureLayer> {
         use base64::{Engine as _, engine::general_purpose::STANDARD as base64};
         use sigstore_protobuf_specs::dev::sigstore::bundle::v1::Bundle as ProtoBundle;
@@ -489,46 +516,77 @@ impl SignatureLayer {
             )
         })?;
 
-        // v0.3 uses a single leaf Certificate (not X509CertificateChain).
-        let cert_der = match vm.content {
-            Some(VmContent::Certificate(c)) => c.raw_bytes,
-            _ => {
+        // Group the verification material by signer-verification form.
+        // Bundles produced with `--certificate-chain`
+        // (X509CertificateChain) used to be rejected here with a plain
+        // "expected Certificate" error, so the OCI referrers caller
+        // logged and skipped every such layer. `PublicKey` material
+        // (`--key`) remains rejected, as before.
+
+        let vm_content = vm.content;
+        let mut tlog_entries = vm.tlog_entries;
+        let (leaf_der, intermediates) = match vm_content {
+            Some(VmContent::Certificate(c)) => (c.raw_bytes, Vec::new()),
+            Some(VmContent::X509CertificateChain(c)) => {
+                let mut certs = c.certificates.into_iter();
+                let leaf = certs.next().ok_or_else(|| {
+                    SigstoreError::UnexpectedError(
+                        "Sigstore Bundle v0.3: x509CertificateChain in verificationMaterial is empty"
+                            .to_string(),
+                    )
+                })?;
+                (
+                    leaf.raw_bytes,
+                    certs.map(|cert| cert.raw_bytes).collect::<Vec<_>>(),
+                )
+            }
+            Some(VmContent::PublicKey(_)) | None => {
                 return Err(SigstoreError::UnexpectedError(
-                    "Sigstore Bundle v0.3: expected Certificate in verificationMaterial"
+                    "Sigstore Bundle v0.3: expected Certificate or X509CertificateChain in verificationMaterial"
                         .to_string(),
                 ));
             }
         };
 
-        // tlog_entries must contain exactly one entry per the v0.3 spec
-        let entry_count = vm.tlog_entries.len();
-        if entry_count != 1 {
-            return Err(SigstoreError::UnexpectedError(format!(
-                "Sigstore Bundle v0.3 must have exactly 1 tlog entry, got {entry_count}"
-            )));
-        }
-        let tlog_entry = vm
-            .tlog_entries
-            .into_iter()
-            .next()
-            .expect("tlog_entries len already checked to be 1");
-        let integrated_time = tlog_entry.integrated_time;
-
-        // Verify the Signed Entry Timestamp (SET / inclusion promise) and the
-        // Merkle inclusion proof. Rekor keys are mandatory for Sigstore bundle verification.
-        let keys = rekor_pub_keys.ok_or_else(|| {
-            SigstoreError::UnexpectedError(
-                "Sigstore bundle verification requires Rekor public keys".to_string(),
-            )
-        })?;
-        verify_bundle_tlog_entry(
-            &tlog_entry,
-            keys,
-            &envelope_json,
-            &dsse_env.payload,
-            &raw_sig,
-            &cert_der,
-        )?;
+        // A present tlog entry must always verify fully — never silently
+        // ignore it — and at most one entry is meaningful for a single
+        // signature. Only the *absent* case is gated, by
+        // `allow_missing_tlog`: signing configurations without Rekor
+        // produce bundles with no entries, and constraints that require
+        // Rekor evidence (`CertificateVerifier { require_rekor_bundle:
+        // true }`, ...) still reject the resulting `bundle: None` layer
+        // downstream.
+        let (bundle, integrated_time) = match tlog_entries.len() {
+            0 if allow_missing_tlog => (None, None),
+            1 => {
+                let tlog_entry = tlog_entries.remove(0);
+                let keys = rekor_pub_keys.ok_or_else(|| {
+                    SigstoreError::UnexpectedError(
+                        "Sigstore bundle verification requires Rekor public keys when the bundle contains a tlog entry"
+                            .to_string(),
+                    )
+                })?;
+                verify_bundle_tlog_entry(
+                    &tlog_entry,
+                    keys,
+                    &envelope_json,
+                    &dsse_env.payload,
+                    &raw_sig,
+                    &leaf_der,
+                )?;
+                let integrated_time = tlog_entry.integrated_time;
+                (
+                    Some(BundleContent::SigstoreBundle(tlog_entry)),
+                    Some(integrated_time),
+                )
+            }
+            n => {
+                return Err(SigstoreError::UnexpectedError(format!(
+                    "Sigstore Bundle v0.3 must have exactly 1 tlog entry, got {n} \
+                     (bundles without a tlog entry require allow_missing_tlog)"
+                )));
+            }
+        };
 
         // Synthesise a SimpleSigning for compatibility with constraints
         let simple_signing = SimpleSigning {
@@ -544,28 +602,40 @@ impl SignatureLayer {
             optional: None,
         };
 
-        // Attempt to validate the signing certificate against the Fulcio cert
-        // pool.  A failure here means `certificate_signature` is `None`, so
-        // any downstream `CertificateVerifier` constraint will reject this
-        // layer.
-        let certificate_signature = if let Some(pool) = fulcio_cert_pool {
-            match CertificateSignature::from_der_certificate(&cert_der, pool, integrated_time) {
-                Ok(cs) => Some(cs),
-                Err(e) => {
-                    info!(reason=?e, "Sigstore bundle certificate did not validate against Fulcio pool; layer will have no certificate_signature");
-                    None
+        // Attempt to validate the signing certificate against the Fulcio
+        // cert pool, feeding it any intermediates the bundle carries
+        // (`--allow-certificate-chain`). A failure here means
+        // `certificate_signature` is `None`, so certificate-subject
+        // constraints will reject this layer; pinned-key constraints
+        // verify the signature themselves and are unaffected.
+        let certificate_signature = match fulcio_cert_pool {
+            Some(pool) => {
+                let signature = CertificateSignature::from_der_certificate(
+                    &leaf_der,
+                    pool,
+                    &intermediates,
+                    integrated_time,
+                );
+
+                match signature {
+                    Ok(cs) => Some(cs),
+                    Err(e) => {
+                        info!(reason=?e, "Sigstore bundle certificate did not validate against Fulcio pool; layer will have no certificate_signature");
+                        None
+                    }
                 }
             }
-        } else {
-            info!("Ignoring certificate in Sigstore bundle: fulcio cert pool not provided");
-            None
+            None => {
+                info!("Ignoring certificate in Sigstore bundle: fulcio cert pool not provided");
+                None
+            }
         };
 
         Ok(SignatureLayer {
             simple_signing,
             oci_digest: layer_digest.to_string(),
             certificate_signature,
-            bundle: Some(BundleContent::SigstoreBundle(tlog_entry)),
+            bundle,
             signature: Some(dsse_sig),
             raw_data: pae_bytes,
         })
@@ -774,7 +844,7 @@ fn verify_bundle_tlog_entry(
 /// - `spec.signatures[0].signature` decodes to the same bytes as the
 ///   bundle's DSSE signature.
 /// - `spec.signatures[0].verifier` is `base64(PEM cert)` that contains the
-///   same DER bytes as the bundle's certificate.
+///   same DER bytes as the bundle's leaf certificate.
 ///
 /// Without these checks, a valid SET + Merkle proof would only prove that
 /// `canonicalized_body` was logged at some point, but it would *not* prove
@@ -968,7 +1038,6 @@ fn verify_bundle_tlog_body_consistency(
             "tlog body verifier certificate does not match bundle certificate".to_string(),
         ));
     }
-
     Ok(())
 }
 
@@ -1093,21 +1162,46 @@ impl CertificateSignature {
     }
 
     /// Create a `CertificateSignature` from a DER-encoded X.509 certificate
-    /// and an `integrated_time` value taken from the transparency log entry.
+    /// and an optional `integrated_time` value taken from the transparency
+    /// log entry.
     ///
     /// This is used when verifying Sigstore Bundle signatures (new bundle format),
     /// where the certificate is stored as raw DER bytes inside the bundle's
-    /// `verificationMaterial.certificate.rawBytes` field (base64-encoded).
+    /// `verificationMaterial.certificate.rawBytes` field (base64-encoded),
+    /// either directly or as the first entry of an
+    /// `x509CertificateChain`.
+    ///
+    /// `integrated_time` is `None` for bundles without a transparency log
+    /// entry (e.g. cosign signing configurations with no Rekor). In that
+    /// case the certificate's key usages, SAN and not-before validity are
+    /// still checked, but there is no signing timestamp to check the
+    /// certificate's expiry window against, so that one check is skipped
+    /// rather than fabricating a timestamp (which previously forced
+    /// no-tlog certificates to always fail `is_trusted`).
+    ///
+    /// `intermediates` are DER-encoded untrusted intermediates carried by
+    /// the bundle after the leaf (`--allow-certificate-chain`); they are
+    /// considered, via a borrowing
+    /// [`ChainedCertificatePool`](crate::crypto::certificate_pool::ChainedCertificatePool)
+    /// wrapper, when chaining the leaf to a trusted root in
+    /// `fulcio_cert_pool`.
     pub(crate) fn from_der_certificate(
         cert_der: &[u8],
         fulcio_cert_pool: &CertificatePool,
-        integrated_time: i64,
+        intermediates: &[Vec<u8>],
+        integrated_time: Option<i64>,
     ) -> Result<Self> {
         let cert = Certificate::from_der(cert_der)
             .map_err(|e| SigstoreError::X509Error(format!("parse from der: {e}")))?;
 
-        // Ensure the certificate has been issued by Fulcio
-        fulcio_cert_pool.verify_der_cert(
+        // Ensure the certificate has been issued by a trusted root,
+        // considering any bundle-carried intermediates.
+        let chain = crate::crypto::certificate_pool::ChainedCertificatePool::new(
+            fulcio_cert_pool,
+            intermediates,
+        );
+        
+        chain.verify_der_cert(
             cert_der,
             Some(pki_types::UnixTime::since_unix_epoch(
                 cert.tbs_certificate()
@@ -1117,7 +1211,14 @@ impl CertificateSignature {
             )),
         )?;
 
-        crypto::certificate::is_trusted(&cert, integrated_time)?;
+        match integrated_time {
+            Some(integrated_time) => crypto::certificate::is_trusted(&cert, integrated_time)?,
+            None => {
+                crypto::certificate::verify_key_usages(&cert)?;
+                crypto::certificate::verify_has_san(&cert)?;
+                crypto::certificate::verify_validity(&cert)?;
+            }
+        }
 
         let subject = CertificateSubject::from_certificate(&cert)?;
         let verification_key =
@@ -1178,11 +1279,13 @@ fn get_cert_extension_by_oid(
     ext_oid: ObjectIdentifier,
     ext_oid_name: &str,
 ) -> Result<Option<String>> {
+    // Certificates issued outside Fulcio (e.g. a private CA) carry none of
+    // the Sigstore OIDs; a certificate with no extensions at all simply
+    // has none of them either, rather than being malformed for our purposes.
     cert.tbs_certificate()
         .extensions()
-        .ok_or(SigstoreError::X509Error(
-            "Certificate's extension is empty".to_string(),
-        ))?
+        .map(|extensions| extensions.as_slice())
+        .unwrap_or_default()
         .iter()
         .find(|ext| ext.extn_id == ext_oid)
         .map(|ext| {
@@ -1769,8 +1872,12 @@ JsB89BPhZYch0U0hKANx5TY+ncrm0s8bfJxxHoenAEFhwhuXeb4PqIrtoQ==
             .unwrap()
             .timestamp();
 
-        let result =
-            CertificateSignature::from_der_certificate(&cert_der, &cert_pool, integrated_time);
+        let result = CertificateSignature::from_der_certificate(
+            &cert_der,
+            &cert_pool,
+            &[],
+            Some(integrated_time),
+        );
 
         match expected_subject {
             Some(subject) => {
@@ -1808,8 +1915,9 @@ JsB89BPhZYch0U0hKANx5TY+ncrm0s8bfJxxHoenAEFhwhuXeb4PqIrtoQ==
         ];
         let cert_pool = CertificatePool::from_certificates(certs, []).unwrap();
 
-        let error = CertificateSignature::from_der_certificate(b"not valid der", &cert_pool, 0)
-            .expect_err("Didn't get an error");
+        let error =
+            CertificateSignature::from_der_certificate(b"not valid der", &cert_pool, &[], Some(0))
+                .expect_err("Didn't get an error");
         assert!(
             matches!(error, SigstoreError::X509Error(ref msg) if msg.contains("parse from der")),
             "Unexpected error: {error:?}"
@@ -1945,6 +2053,7 @@ JsB89BPhZYch0U0hKANx5TY+ncrm0s8bfJxxHoenAEFhwhuXeb4PqIrtoQ==
                 &source_ref,
                 None,
                 Some(&rekor_pub_keys),
+                false,
             );
 
             match expected_manifest_digest {
@@ -2007,6 +2116,7 @@ JsB89BPhZYch0U0hKANx5TY+ncrm0s8bfJxxHoenAEFhwhuXeb4PqIrtoQ==
                 &source_ref,
                 None,
                 Some(&rekor_pub_keys),
+                false,
             )
             .expect_err("invalid type fields must be rejected");
 
@@ -2074,6 +2184,7 @@ JsB89BPhZYch0U0hKANx5TY+ncrm0s8bfJxxHoenAEFhwhuXeb4PqIrtoQ==
                 &source_ref,
                 None,
                 rekor_pub_keys.as_ref(),
+                false,
             );
             let expect_ok = matches!(scenario, RekorKeyScenario::Valid);
             assert_eq!(
@@ -2134,6 +2245,7 @@ JsB89BPhZYch0U0hKANx5TY+ncrm0s8bfJxxHoenAEFhwhuXeb4PqIrtoQ==
                 &source_ref,
                 None,
                 Some(&rekor_pub_keys),
+                false,
             )
             .expect_err("wrong signature count must be rejected");
 
@@ -2411,6 +2523,7 @@ JsB89BPhZYch0U0hKANx5TY+ncrm0s8bfJxxHoenAEFhwhuXeb4PqIrtoQ==
                 &source_ref,
                 Some(&fulcio_pool),
                 Some(&rekor_pub_keys),
+                false,
             )
             .expect("layer must be produced even when cert is not in pool");
 
@@ -2445,13 +2558,41 @@ JsB89BPhZYch0U0hKANx5TY+ncrm0s8bfJxxHoenAEFhwhuXeb4PqIrtoQ==
             serde_json::to_vec(&bundle).expect("re-serialise must succeed")
         }
 
-        #[rstest]
-        #[case::zero_entries(0, "exactly 1 tlog entry, got 0")]
-        #[case::two_entries(2, "exactly 1 tlog entry, got 2")]
-        fn from_sigstore_bundle_rejects_wrong_tlog_entry_count(
-            #[case] count: usize,
-            #[case] expected_fragment: &str,
-        ) {
+        /// Zero tlog entries is the no-Rekor signing configuration cosign
+        /// produces with `"rekorTlogConfig":{}` (verified with
+        /// `--insecure-ignore-tlog`): with `allow_missing_tlog` set, the
+        /// layer is returned with no tlog evidence and needs no Rekor
+        /// keys. By default the same bundle is rejected, a present entry
+        /// is still verified even when the flag is set, and more than one
+        /// entry for a single signature is meaningless and rejected.
+        #[test]
+        fn from_sigstore_bundle_without_tlog_entry_is_accepted() {
+            let source_ref: OciReference = "ghcr.io/kubewarden/kubewarden-controller:v1.34.0"
+                .parse()
+                .unwrap();
+            let layer_digest =
+                "sha256:121ecb638da858178a0d57de5686709769f15b47d9fa5e3270dd7c64aea046d5";
+            let subject_digest =
+                "sha256:c811d58de79c92f03214e63aa339484e488d694ae8a6283b5f3f17a9faf50172";
+
+            let bundle = bundle_with_tlog_entry_count(0);
+            let layer = SignatureLayer::from_sigstore_bundle(
+                &bundle,
+                layer_digest,
+                subject_digest,
+                &source_ref,
+                None,
+                None,
+                true,
+            )
+            .expect("a bundle with no tlog entries must be accepted without Rekor keys");
+
+            assert!(layer.bundle.is_none());
+            assert!(layer.signature.is_some());
+        }
+
+        #[test]
+        fn from_sigstore_bundle_without_tlog_entry_is_rejected_by_default() {
             let source_ref: OciReference = "ghcr.io/kubewarden/kubewarden-controller:v1.34.0"
                 .parse()
                 .unwrap();
@@ -2462,7 +2603,74 @@ JsB89BPhZYch0U0hKANx5TY+ncrm0s8bfJxxHoenAEFhwhuXeb4PqIrtoQ==
             let (key_id, rekor_key) = get_rekor_public_key();
             let rekor_pub_keys = BTreeMap::from([(key_id, rekor_key)]);
 
-            let bundle = bundle_with_tlog_entry_count(count);
+            let bundle = bundle_with_tlog_entry_count(0);
+            let err = SignatureLayer::from_sigstore_bundle(
+                &bundle,
+                layer_digest,
+                subject_digest,
+                &source_ref,
+                None,
+                Some(&rekor_pub_keys),
+                false,
+            )
+            .expect_err("zero tlog entries must be rejected by default");
+
+            match err {
+                SigstoreError::UnexpectedError(msg) => assert!(
+                    msg.contains("exactly 1 tlog entry, got 0"),
+                    "error should reject the missing entry, got '{msg}'"
+                ),
+                other => panic!("unexpected error type: {other:?}"),
+            }
+        }
+
+        /// `allow_missing_tlog` tolerates *absence* only: a bundle that
+        /// carries an entry still requires Rekor keys and full
+        /// verification of that entry.
+        #[test]
+        fn from_sigstore_bundle_with_tlog_entry_still_requires_rekor_keys_when_missing_tlog_allowed()
+         {
+            let source_ref: OciReference = "ghcr.io/kubewarden/kubewarden-controller:v1.34.0"
+                .parse()
+                .unwrap();
+            let layer_digest =
+                "sha256:121ecb638da858178a0d57de5686709769f15b47d9fa5e3270dd7c64aea046d5";
+            let subject_digest =
+                "sha256:c811d58de79c92f03214e63aa339484e488d694ae8a6283b5f3f17a9faf50172";
+
+            let err = SignatureLayer::from_sigstore_bundle(
+                REAL_BUNDLE_V03.as_bytes(),
+                layer_digest,
+                subject_digest,
+                &source_ref,
+                None,
+                None,
+                true,
+            )
+            .expect_err("a present tlog entry must still require Rekor keys");
+
+            match err {
+                SigstoreError::UnexpectedError(msg) => assert!(
+                    msg.contains("requires Rekor public keys"),
+                    "error should require Rekor keys, got '{msg}'"
+                ),
+                other => panic!("unexpected error type: {other:?}"),
+            }
+        }
+
+        #[test]
+        fn from_sigstore_bundle_rejects_two_tlog_entries() {
+            let source_ref: OciReference = "ghcr.io/kubewarden/kubewarden-controller:v1.34.0"
+                .parse()
+                .unwrap();
+            let layer_digest =
+                "sha256:121ecb638da858178a0d57de5686709769f15b47d9fa5e3270dd7c64aea046d5";
+            let subject_digest =
+                "sha256:c811d58de79c92f03214e63aa339484e488d694ae8a6283b5f3f17a9faf50172";
+            let (key_id, rekor_key) = get_rekor_public_key();
+            let rekor_pub_keys = BTreeMap::from([(key_id, rekor_key)]);
+
+            let bundle = bundle_with_tlog_entry_count(2);
 
             let err = SignatureLayer::from_sigstore_bundle(
                 &bundle,
@@ -2471,13 +2679,307 @@ JsB89BPhZYch0U0hKANx5TY+ncrm0s8bfJxxHoenAEFhwhuXeb4PqIrtoQ==
                 &source_ref,
                 None,
                 Some(&rekor_pub_keys),
+                false,
             )
-            .expect_err("wrong tlog entry count must be rejected");
+            .expect_err("two tlog entries must be rejected");
 
             match err {
                 SigstoreError::UnexpectedError(msg) => assert!(
-                    msg.contains(expected_fragment),
-                    "error should contain '{expected_fragment}', got '{msg}'"
+                    msg.contains("exactly 1 tlog entry, got 2"),
+                    "error should reject the entry count, got '{msg}'"
+                ),
+                other => panic!("unexpected error type: {other:?}"),
+            }
+        }
+        // -----------------------------------------------------------------------
+        // Cosign-style bundles: custom CA, no Rekor
+        //
+        // These reproduce the bundles produced by signing with a locally
+        // generated CA hierarchy and an empty Rekor signing configuration
+        // (`cosign sign --certificate ... --certificate-chain ...`,
+        // verified with `--allow-certificate-chain ... --insecure-ignore-tlog`),
+        // as opposed to keyless Fulcio/Rekor bundles. The chain
+        // verification material and the absence of tlog entries used to
+        // make `from_sigstore_bundle` reject (and the referrers caller
+        // skip) every such layer.
+        // -----------------------------------------------------------------------
+
+        struct CosignStyleKeys {
+            root_der: Vec<u8>,
+            intermediate_der: Vec<u8>,
+            leaf_der: Vec<u8>,
+            leaf_signer: crate::crypto::SigStoreSigner,
+        }
+
+        /// Build a Root CA -> Intermediate CA -> leaf code-signing
+        /// certificate hierarchy mirroring a private cosign CA, plus a
+        /// signer for the leaf key.
+        fn cosign_style_keys() -> CosignStyleKeys {
+            use rcgen::{
+                BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+                KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType,
+            };
+
+            let reparse = |kp: &KeyPair| {
+                KeyPair::from_pem(&kp.serialize_pem()).expect("re-parse generated key")
+            };
+
+            // Root CA
+            let root_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut root_params = CertificateParams::new(Vec::new()).unwrap();
+            root_params
+                .distinguished_name
+                .push(DnType::CommonName, "Edgehog Test Root CA");
+            root_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(1));
+            root_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+            let root_cert = root_params.self_signed(&root_key).unwrap();
+            let root_der = root_cert.der().to_vec();
+
+            // Intermediate CA, signed by the root
+            let intermediate_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut intermediate_params = CertificateParams::new(Vec::new()).unwrap();
+            intermediate_params
+                .distinguished_name
+                .push(DnType::CommonName, "Edgehog Test Intermediate CA");
+            intermediate_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+            intermediate_params.key_usages =
+                vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+            let intermediate_cert = intermediate_params
+                .signed_by(
+                    &intermediate_key,
+                    &Issuer::from_params(&root_params, reparse(&root_key)),
+                )
+                .unwrap();
+            let intermediate_der = intermediate_cert.der().to_vec();
+
+            // Leaf code-signing certificate, signed by the intermediate
+            let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut leaf_params = CertificateParams::new(Vec::new()).unwrap();
+            leaf_params
+                .distinguished_name
+                .push(DnType::CommonName, "Edgehog Image Signer");
+            leaf_params.is_ca = IsCa::NoCa;
+            leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+            leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::CodeSigning];
+            leaf_params.subject_alt_names =
+                vec![SanType::Rfc822Name("signer@edgehog.io".try_into().unwrap())];
+            let leaf_cert = leaf_params
+                .signed_by(
+                    &leaf_key,
+                    &Issuer::from_params(&intermediate_params, reparse(&intermediate_key)),
+                )
+                .unwrap();
+            let leaf_der = leaf_cert.der().to_vec();
+
+            let leaf_key_pair = crate::crypto::signing_key::SigStoreKeyPair::from_pem(
+                leaf_key.serialize_pem().as_bytes(),
+            )
+            .expect("leaf key must parse");
+            let leaf_signer = leaf_key_pair
+                .to_sigstore_signer(&SigningScheme::ECDSA_P256_SHA256_ASN1)
+                .expect("leaf signer must build");
+
+            CosignStyleKeys {
+                root_der,
+                intermediate_der,
+                leaf_der,
+                leaf_signer,
+            }
+        }
+
+        const COSIGN_STYLE_SUBJECT_HEX: &str =
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        /// Build a v0.3 bundle JSON signing `COSIGN_STYLE_SUBJECT_HEX`
+        /// with the leaf key, carrying `verification_material` verbatim
+        /// and — like a no-Rekor signing config — no tlog entries.
+        fn cosign_style_bundle(
+            keys: &CosignStyleKeys,
+            verification_material: serde_json::Value,
+        ) -> Vec<u8> {
+            use base64::{Engine as _, engine::general_purpose::STANDARD as base64};
+
+            let payload = serde_json::json!({
+                "_type": "https://in-toto.io/Statement/v1",
+                "subject": [{ "digest": { "sha256": COSIGN_STYLE_SUBJECT_HEX } }],
+                "predicateType": "https://sigstore.dev/cosign/sign/v1",
+                "predicate": {},
+            });
+            let payload_bytes = serde_json::to_vec(&payload).unwrap();
+            let pae = crate::bundle::verify::models::compute_pae(
+                DSSE_PAYLOAD_TYPE_IN_TOTO_JSON,
+                &payload_bytes,
+            );
+            let sig = keys.leaf_signer.sign(&pae).expect("sign PAE");
+
+            let bundle = serde_json::json!({
+                "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+                "verificationMaterial": verification_material,
+                "dsseEnvelope": {
+                    "payload": base64.encode(&payload_bytes),
+                    "payloadType": DSSE_PAYLOAD_TYPE_IN_TOTO_JSON,
+                    "signatures": [{ "sig": base64.encode(&sig) }],
+                },
+            });
+            serde_json::to_vec(&bundle).unwrap()
+        }
+
+        fn cosign_style_layer(
+            bundle: &[u8],
+            fulcio_cert_pool: Option<&CertificatePool>,
+        ) -> SignatureLayer {
+            let source_ref: OciReference = "localhost:5000/test/alpine:latest".parse().unwrap();
+            SignatureLayer::from_sigstore_bundle(
+                bundle,
+                "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                &format!("sha256:{COSIGN_STYLE_SUBJECT_HEX}"),
+                &source_ref,
+                fulcio_cert_pool,
+                None,
+                true,
+            )
+            .expect("cosign-style bundle must produce a layer")
+        }
+
+        fn cert_pool_with_root(root_der: &[u8]) -> CertificatePool {
+            CertificatePool::from_certificates([pki_types::CertificateDer::from(root_der)], [])
+                .expect("root CA must build a cert pool")
+        }
+
+        /// `cosign sign --certificate leaf.crt --certificate-chain
+        /// ca-bundle.crt` (verified `--allow-certificate-chain`): the
+        /// bundle carries leaf + intermediate. The intermediate must be
+        /// fed to the cert pool for the leaf to validate against the
+        /// root trust anchor, yielding a certificate signature usable by
+        /// certificate-subject constraints.
+        #[test]
+        fn certificate_chain_bundle_without_tlog_uses_bundle_intermediates() {
+            use base64::{Engine as _, engine::general_purpose::STANDARD as base64};
+
+            use crate::cosign::verification_constraint::{
+                CertSubjectEmailVerifier, CertificateVerifier, VerificationConstraint,
+                cert_subject_email_verifier::StringVerifier,
+            };
+
+            let keys = cosign_style_keys();
+            let pool = cert_pool_with_root(&keys.root_der);
+
+            let chain_bundle = cosign_style_bundle(
+                &keys,
+                serde_json::json!({
+                    "x509CertificateChain": {
+                        "certificates": [
+                            { "rawBytes": base64.encode(&keys.leaf_der) },
+                            { "rawBytes": base64.encode(&keys.intermediate_der) },
+                        ]
+                    }
+                }),
+            );
+            let layer = cosign_style_layer(&chain_bundle, Some(&pool));
+            assert!(layer.bundle.is_none());
+
+            let certificate_signature = layer
+                .certificate_signature
+                .as_ref()
+                .expect("leaf must validate via the bundle's intermediate");
+            assert_eq!(
+                certificate_signature.subject,
+                CertificateSubject::Email("signer@edgehog.io".to_string())
+            );
+
+            // `--certificate-identity signer@edgehog.io` equivalent.
+            let email_verifier = CertSubjectEmailVerifier {
+                email: StringVerifier::ExactMatch("signer@edgehog.io".to_string()),
+                issuer: None,
+            };
+            assert!(email_verifier.verify(&layer).unwrap());
+
+            // Edgehog-style pinned leaf certificate verifier, with the
+            // CA bundle (intermediate + root) as its chain.
+            let ca_chain = vec![
+                crate::registry::Certificate {
+                    encoding: crate::registry::CertificateEncoding::Der,
+                    data: keys.intermediate_der.clone(),
+                },
+                crate::registry::Certificate {
+                    encoding: crate::registry::CertificateEncoding::Der,
+                    data: keys.root_der.clone(),
+                },
+            ];
+            let cert_verifier =
+                CertificateVerifier::from_der(&keys.leaf_der, false, Some(&ca_chain))
+                    .expect("leaf certificate verifier");
+            assert!(cert_verifier.verify(&layer).unwrap());
+
+            // Without the intermediate in the bundle, the same pool
+            // cannot build a path leaf -> root: no certificate signature
+            // (but the layer is still returned for pinned-key checks).
+            let leaf_only_bundle = cosign_style_bundle(
+                &keys,
+                serde_json::json!({
+                    "x509CertificateChain": {
+                        "certificates": [{ "rawBytes": base64.encode(&keys.leaf_der) }]
+                    }
+                }),
+            );
+            let layer = cosign_style_layer(&leaf_only_bundle, Some(&pool));
+            assert!(
+                layer.certificate_signature.is_none(),
+                "leaf issued by an intermediate must not validate against the root alone"
+            );
+        }
+
+        /// Single-certificate verification material
+        /// (`VmContent::Certificate`, e.g. a Fulcio-style leaf): accepted
+        /// without a tlog entry; certificate validation still applies.
+        #[test]
+        fn certificate_bundle_without_tlog_is_accepted() {
+            use base64::{Engine as _, engine::general_purpose::STANDARD as base64};
+
+            let keys = cosign_style_keys();
+            let pool = cert_pool_with_root(&keys.root_der);
+            let bundle = cosign_style_bundle(
+                &keys,
+                serde_json::json!({
+                    "certificate": { "rawBytes": base64.encode(&keys.leaf_der) }
+                }),
+            );
+
+            let layer = cosign_style_layer(&bundle, Some(&pool));
+            assert!(layer.bundle.is_none());
+            assert!(
+                layer.certificate_signature.is_none(),
+                "single leaf cert carries no intermediate, so it cannot chain to the root pool"
+            );
+            assert!(layer.signature.is_some());
+        }
+
+        #[test]
+        fn empty_certificate_chain_is_rejected() {
+            let mut bundle: serde_json::Value =
+                serde_json::from_str(REAL_BUNDLE_V03).expect("fixture must be valid JSON");
+            bundle["verificationMaterial"] = serde_json::json!({
+                "x509CertificateChain": { "certificates": [] }
+            });
+
+            let source_ref: OciReference = "ghcr.io/kubewarden/kubewarden-controller:v1.34.0"
+                .parse()
+                .unwrap();
+            let err = SignatureLayer::from_sigstore_bundle(
+                serde_json::to_vec(&bundle).unwrap().as_slice(),
+                "sha256:121ecb638da858178a0d57de5686709769f15b47d9fa5e3270dd7c64aea046d5",
+                "sha256:c811d58de79c92f03214e63aa339484e488d694ae8a6283b5f3f17a9faf50172",
+                &source_ref,
+                None,
+                None,
+                false,
+            )
+            .expect_err("an empty certificate chain must be rejected");
+
+            match err {
+                SigstoreError::UnexpectedError(msg) => assert!(
+                    msg.contains("x509CertificateChain in verificationMaterial is empty"),
+                    "error should reject the empty chain, got '{msg}'"
                 ),
                 other => panic!("unexpected error type: {other:?}"),
             }
